@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+
+LOG_FILE="system_monitor_log.txt"
+ARCHIVE_DIR="ArchiveLogs"
+
+touch "$LOG_FILE"
+mkdir -p "$ARCHIVE_DIR"
+
+timestamp() {
+    date '+%Y-%m-%d %H:%M:%S'
+}
+
+log_action() {
+    echo "$(timestamp) | $1" >> "$LOG_FILE"
+}
+
+pause_screen() {
+    echo
+    read -rp "Pulsa Enter para continuar..." _
+}
+
+is_numeric() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+# Portable uppercase (Bash 3.x no soporta ${var^^}, p. ej. macOS por defecto)
+uppercase() {
+    printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
+}
+
+show_cpu_memory_usage() {
+    echo "================ CPU USAGE ================"
+    top -bn1 | head -5
+    echo
+    echo "============== MEMORY USAGE =============="
+    free -h
+    log_action "Viewed current CPU and memory usage"
+}
+
+show_top_memory_processes() {
+    echo "======= TOP 10 MEMORY-CONSUMING PROCESSES ======="
+    printf "%-8s %-15s %-8s %-8s %-25s\n" "PID" "USER" "%CPU" "%MEM" "COMMAND"
+    ps -eo pid,user,%cpu,%mem,comm --sort=-%mem | awk 'NR>1 {printf "%-8s %-15s %-8s %-8s %-25s\n",$1,$2,$3,$4,$5}' | head -10
+    log_action "Viewed top 10 memory-consuming processes"
+}
+
+is_critical_process() {
+    local pid="$1"
+    local comm
+
+    comm=$(ps -p "$pid" -o comm= 2>/dev/null | xargs)
+
+    [[ -z "$comm" ]] && return 1
+
+    if [[ "$pid" -eq 1 || "$pid" -eq "$$" || "$pid" -eq "$PPID" ]]; then
+        return 0
+    fi
+
+    case "$comm" in
+        systemd|init|kthreadd|ksoftirqd*|migration*|rcu_*|dbus-daemon|systemd-logind|systemd-journald|sshd|cron|agetty|login|NetworkManager|polkitd|rsyslogd)
+            return 0
+            ;;
+    esac
+
+    if [[ "$comm" =~ ^\[.*\]$ ]]; then
+        return 0
+    fi
+
+    return 1
+}
+
+terminate_process_safely() {
+    local pid confirm proc_info
+
+    read -rp "Introduce el PID del proceso a terminar: " pid
+
+    if ! is_numeric "$pid"; then
+        echo "PID no válido."
+        log_action "Invalid PID entered for termination: $pid"
+        return
+    fi
+
+    if ! ps -p "$pid" > /dev/null 2>&1; then
+        echo "Ese proceso no existe."
+        log_action "Termination failed: PID $pid does not exist"
+        return
+    fi
+
+    if is_critical_process "$pid"; then
+        echo "No se puede terminar ese proceso: está protegido como proceso crítico."
+        log_action "Blocked termination attempt for critical process PID $pid"
+        return
+    fi
+
+    echo
+    echo "Proceso seleccionado:"
+    ps -p "$pid" -o pid=,user=,%cpu=,%mem=,comm= | awk '{printf "PID: %-8s USER: %-12s CPU: %-8s MEM: %-8s CMD: %s\n",$1,$2,$3,$4,$5}'
+    echo
+
+    read -rp "¿Confirmas terminar este proceso? (Y/N): " confirm
+
+    case "$(uppercase "$confirm")" in
+        Y)
+            if kill "$pid" 2>/dev/null; then
+                echo "Señal SIGTERM enviada correctamente al proceso $pid."
+                log_action "Terminated process PID $pid safely with SIGTERM"
+            else
+                echo "No se pudo terminar el proceso $pid."
+                log_action "Failed to terminate process PID $pid"
+            fi
+            ;;
+        N)
+            echo "Operación cancelada."
+            log_action "Termination cancelled for PID $pid"
+            ;;
+        *)
+            echo "Entrada no válida. Debes responder Y o N."
+            log_action "Invalid confirmation during termination for PID $pid"
+            ;;
+    esac
+}
+
+inspect_directory_disk_usage() {
+    local dir_path
+
+    read -rp "Introduce la ruta del directorio a inspeccionar: " dir_path
+
+    if [[ ! -d "$dir_path" ]]; then
+        echo "El directorio no existe."
+        log_action "Disk inspection failed for invalid directory: $dir_path"
+        return
+    fi
+
+    echo
+    echo "Uso del directorio:"
+    du -sh "$dir_path"
+    echo
+    echo "Uso del filesystem donde está el directorio:"
+    df -h "$dir_path"
+    log_action "Inspected disk usage for directory: $dir_path"
+}
+
+archive_large_logs() {
+    local search_dir
+    local archive_size
+    local found_any=0
+
+    read -rp "Introduce la ruta donde buscar archivos .log grandes (Enter = directorio actual): " search_dir
+    [[ -z "$search_dir" ]] && search_dir="."
+
+    if [[ ! -d "$search_dir" ]]; then
+        echo "El directorio no existe."
+        log_action "Large log scan failed for invalid directory: $search_dir"
+        return
+    fi
+
+    mkdir -p "$ARCHIVE_DIR"
+
+    while IFS= read -r -d '' file; do
+        found_any=1
+        base_name=$(basename "$file")
+        ts=$(date '+%Y%m%d_%H%M%S')
+        archive_file="$ARCHIVE_DIR/${base_name}_${ts}.gz"
+
+        if gzip -c "$file" > "$archive_file"; then
+            echo "Archivado: $file -> $archive_file"
+            log_action "Archived large log file: $file to $archive_file"
+        else
+            echo "Error al archivar: $file"
+            log_action "Failed to archive log file: $file"
+        fi
+    done < <(find "$search_dir" -type f -name "*.log" -size +50M -print0 2>/dev/null)
+
+    if [[ "$found_any" -eq 0 ]]; then
+        echo "No se encontraron archivos .log mayores de 50MB."
+        log_action "No large log files found in: $search_dir"
+    fi
+
+    # du -sb es GNU; du -sk * 1024 funciona en Linux y BSD/macOS
+    archive_size=$(du -sk "$ARCHIVE_DIR" 2>/dev/null | awk '{print $1 * 1024}')
+    archive_size=${archive_size:-0}
+
+    if (( archive_size > 1073741824 )); then
+        echo "WARNING: ArchiveLogs supera 1GB de almacenamiento."
+        log_action "WARNING: ArchiveLogs exceeded 1GB"
+    fi
+}
+
+view_recent_log_entries() {
+    echo "========== LAST LOG ENTRIES =========="
+    tail -20 "$LOG_FILE" 2>/dev/null || echo "No hay entradas todavía."
+    log_action "Viewed recent log entries"
+}
+
+bye_system() {
+    local answer
+    read -rp "¿Seguro que quieres salir? (Y/N): " answer
+
+    case "$(uppercase "$answer")" in
+        Y)
+            log_action "Program exited with Bye command"
+            echo "Bye."
+            exit 0
+            ;;
+        N)
+            echo "Salida cancelada."
+            log_action "Exit cancelled by user"
+            ;;
+        *)
+            echo "Entrada no válida. Debes responder Y o N."
+            log_action "Invalid exit confirmation entered"
+            ;;
+    esac
+}
+
+main_menu() {
+    while true; do
+        echo
+        echo "=================================================="
+        echo " UNIVERSITY DATA CENTRE PROCESS MANAGEMENT SYSTEM "
+        echo "=================================================="
+        echo "1. Display current CPU and memory usage"
+        echo "2. List top 10 memory-consuming processes"
+        echo "3. Terminate a process safely"
+        echo "4. Inspect disk usage of a directory"
+        echo "5. Detect and archive large log files"
+        echo "6. View recent system log entries"
+        echo "7. Bye"
+        echo "=================================================="
+
+        read -rp "Choose an option: " choice
+        echo
+
+        case "$choice" in
+            1)
+                show_cpu_memory_usage
+                pause_screen
+                ;;
+            2)
+                show_top_memory_processes
+                pause_screen
+                ;;
+            3)
+                terminate_process_safely
+                pause_screen
+                ;;
+            4)
+                inspect_directory_disk_usage
+                pause_screen
+                ;;
+            5)
+                archive_large_logs
+                pause_screen
+                ;;
+            6)
+                view_recent_log_entries
+                pause_screen
+                ;;
+            7|Bye|bye|BYE)
+                bye_system
+                ;;
+            *)
+                echo "Opción no válida. Inténtalo otra vez."
+                log_action "Invalid menu option entered: $choice"
+                pause_screen
+                ;;
+        esac
+    done
+}
+
+main_menu
